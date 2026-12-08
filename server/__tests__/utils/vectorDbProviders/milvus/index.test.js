@@ -43,8 +43,6 @@ jest.mock("../../../../utils/chats", () => ({
 
 const COUNT_FIELD = "count(*)";
 
-// Same read as @zilliz/milvus2-sdk-node 2.3.5 MilvusClient.count. An empty
-// query result throws before the caller can see the status.
 function sdkCount(queryResult) {
   return {
     status: queryResult.status,
@@ -103,13 +101,14 @@ const standaloneMissing = queryReply(
   {
     error_code: "CollectionNotExists",
     code: 100,
-    reason: "collection not found",
+    reason: "can't find collection: anythingllm_notes",
   },
   []
 );
 const legacyMissing = queryReply(
   {
     error_code: "UnexpectedError",
+    code: 0,
     reason: "can't find collection: anythingllm_notes",
   },
   []
@@ -135,13 +134,13 @@ describe("Milvus namespaceCount", () => {
   const missingShapes = [
     ["Milvus Lite code 100", liteMissing],
     ["CollectionNotExists and code 100", standaloneMissing],
-    ["UnexpectedError ending in can't find collection", legacyMissing],
+    ["UnexpectedError code 0 ending in can't find collection", legacyMissing],
     [
       "UnexpectedError code 0 ending in can't find collection default:",
       legacyDefaultDbMissing,
     ],
     [
-      "CollectionNotExists with no code and a can't find collection reason",
+      "CollectionNotExists code 0 ending in can't find collection",
       legacyConstructorMissing,
     ],
   ];
@@ -184,6 +183,24 @@ describe("Milvus namespaceCount", () => {
     const provider = loadProvider("milvus");
 
     await expect(provider.namespaceCount("notes")).resolves.toBe(0);
+  });
+
+  test("throws when code 100 is not a missing-collection reply", async () => {
+    installClient({
+      anythingllm_notes: queryReply(
+        {
+          error_code: "Success",
+          code: 100,
+          reason: "collection not loaded",
+        },
+        []
+      ),
+    });
+    const provider = loadProvider("milvus");
+
+    await expect(provider.namespaceCount("notes")).rejects.toThrow(
+      /collection not loaded/
+    );
   });
 
   test("throws when the count status is some other error", async () => {

@@ -12,6 +12,72 @@ const { toChunks, getEmbeddingEngineSelection } = require("../../helpers");
 const { sourceIdentifier } = require("../../chats");
 const { VectorDatabase } = require("../base");
 
+const COUNT_FIELD = "count(*)";
+const MISSING_BY_NAME = /can't find collection: \S+$/;
+const MISSING_IN_DATABASE = /can't find collection \S+:\S+$/;
+
+// SDK 2.3.5 sets defaults: true, so an unset proto code arrives as 0.
+function statusCode(status) {
+  const code = status && status.code;
+  return typeof code === "number" && Number.isFinite(code) ? code : NaN;
+}
+
+function namedErrorCode(status) {
+  if (!status || typeof status.error_code !== "string") return "";
+  return status.error_code;
+}
+
+function isCollectionNotExists(status) {
+  return namedErrorCode(status) === "CollectionNotExists";
+}
+
+function isUnexpectedError(status) {
+  return namedErrorCode(status) === "UnexpectedError";
+}
+
+function isSuccessStatus(status) {
+  return namedErrorCode(status) === "Success" && statusCode(status) === 0;
+}
+
+function reasonEndsWithMissingCollection(reason) {
+  if (typeof reason !== "string") return false;
+  const text = reason.trim();
+  return MISSING_BY_NAME.test(text) || MISSING_IN_DATABASE.test(text);
+}
+
+function isLiteMissingCollection(reason, code) {
+  return code === 100 && reason === "collection not found";
+}
+
+function isStandaloneMissingCollection(status, code) {
+  return isCollectionNotExists(status) && code === 100;
+}
+
+function isLegacyMissingCollection(status, reason, code) {
+  return (
+    code === 0 &&
+    reasonEndsWithMissingCollection(reason) &&
+    (isUnexpectedError(status) || isCollectionNotExists(status))
+  );
+}
+
+function isMissingCollectionStatus(status) {
+  if (!status || typeof status !== "object") return false;
+  const reason = typeof status.reason === "string" ? status.reason.trim() : "";
+  const code = statusCode(status);
+  return (
+    isLiteMissingCollection(reason, code) ||
+    isStandaloneMissingCollection(status, code) ||
+    isLegacyMissingCollection(status, reason, code)
+  );
+}
+
+function finiteCount(row) {
+  if (!row || row[COUNT_FIELD] == null || row[COUNT_FIELD] === "") return null;
+  const value = Number(row[COUNT_FIELD]);
+  return Number.isFinite(value) ? value : null;
+}
+
 class Milvus extends VectorDatabase {
   constructor() {
     super();
@@ -54,6 +120,28 @@ class Milvus extends VectorDatabase {
     return { heartbeat: Number(new Date()) };
   }
 
+  async collectionVectorCount(client, collectionName) {
+    const result = await client.query({
+      collection_name: collectionName,
+      output_fields: [COUNT_FIELD],
+    });
+    const status = result && result.status;
+    if (isMissingCollectionStatus(status)) return 0;
+
+    const count = finiteCount(result && result.data && result.data[0]);
+    if (!isSuccessStatus(status) || count === null) {
+      const reason =
+        (status && status.reason) || "count query returned no count(*) row";
+      const detail = status
+        ? `${namedErrorCode(status) || "unknown"}, code ${status.code}`
+        : "no status";
+      throw new Error(
+        `${this.name}::count failed for ${collectionName} (${detail}): ${reason}`
+      );
+    }
+    return count;
+  }
+
   async totalVectors() {
     const { client } = await this.connect();
     const { collection_names } = await client.listCollections();
@@ -61,18 +149,14 @@ class Milvus extends VectorDatabase {
     for (const name of collection_names.filter((n) =>
       n.startsWith("anythingllm_")
     )) {
-      const { data: count } = await client.count({ collection_name: name });
-      total += Number(count ?? 0);
+      total += await this.collectionVectorCount(client, name);
     }
     return total;
   }
 
   async namespaceCount(_namespace = null) {
     const { client } = await this.connect();
-    const { data: count } = await client.count({
-      collection_name: this.normalize(_namespace),
-    });
-    return Number(count ?? 0);
+    return this.collectionVectorCount(client, this.normalize(_namespace));
   }
 
   async namespace(client, namespace = null) {
